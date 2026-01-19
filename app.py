@@ -1,123 +1,127 @@
 import os
-from flask import Flask, render_template, request, redirect, url_for, jsonify, send_file
-from werkzeug.utils import secure_filename
-from parser import analyze_receipt
-from flask_cors import CORS
-import xml.etree.ElementTree as ET
-from xml.dom import minidom
 import io
 import json
 import csv
+import logging
+from flask import Flask, request, jsonify, send_file
+from flask_cors import CORS
+from xml.dom import minidom
+from dotenv import load_dotenv
+from werkzeug.utils import secure_filename
+import xml.etree.ElementTree as ET
+from core.orchestrator import ReceiptOrchestrator
+
+load_dotenv()
+load_dotenv()
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 app = Flask(__name__)
 CORS(app)
 
-app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024
 app.config['UPLOAD_FOLDER'] = 'uploads'
+app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024
+os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
 
-
-MOCK_RECEIPTS_DB = [
-    { "id": '1', "vendorName": 'Sysco Food Services', "totalAmount": 1245.50, "date": '2025-10-24', "category": 'Food Cost', "status": "Approved" },
-    { "id": '2', "vendorName": 'City Utilities', "totalAmount": 340.00, "date": '2025-10-25', "category": 'Utilities', "status": "Needs Review" },
-    { "id": '3', "vendorName": 'Office Supplies Inc.', "totalAmount": 150.75, "date": '2025-10-26', "category": 'Maintenance', "status": "Approved" }
-]
-
-@app.route('/')
-def index():
-    return render_template('index.html')
+orch = ReceiptOrchestrator()
 
 @app.route('/analyze', methods=['POST'])
 def analyze():
-    if 'receipt' not in request.files:
-        print("No file part in the request")
-        return redirect(request.url)
-        
-    file = request.files['receipt']
-
-    if file.filename == '':
-        print("No selected file")
-        return redirect(request.url)
-
-    if file:
-        filename = secure_filename(file.filename)
-        os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
-        filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
-        file.save(filepath)
-        print(f"File saved to: {filepath}")
-
-        try:
-            extracted_data = analyze_receipt(filepath)
-
-            return jsonify({
-                "success": True,
-                "data": extracted_data
-            }), 200
-
-        except Exception as e:
-            print(f"An error occurred during analysis: {e}")
-            return jsonify({
-                "success": False,
-                "error": str(e)
-            }), 500
-
-    return redirect(url_for('index'))
+    file = request.files.get('receipt')
+    if not file: return jsonify({"error": "No file"}), 400
+    
+    os.makedirs("uploads", exist_ok=True)
+    path = os.path.join("uploads", file.filename)
+    file.save(path)
+    
+    try:
+        result = orch.process(path)
+        return jsonify({"success": True, "data": result})
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
 
 @app.route('/export', methods=['POST'])
 def export_receipts():
+    """
+    Receives formatted receipt objects from the frontend and converts
+    them into the requested accounting format (CSV, JSON, or XML).
+    """
     try:
-        # 1. Get the configuration from the front-end request
-        data = request.get_json()
-        export_format = data.get('format')
-        receipt_ids_to_export = data.get('receipt_ids', [])
+        request_data = request.get_json()
+        export_format = request_data.get('format')
+        receipts = request_data.get('data', []) # The "Real" data from frontend
 
-        if not export_format or not receipt_ids_to_export:
-            return jsonify({"success": False, "error": "Format and receipt_ids are required."}), 400
+        if not receipts:
+            return jsonify({"success": False, "error": "No receipts selected for export"}), 400
 
-        # 2. Filter the database for the selected, approved receipts
-        # In a real app, you would query your DB: SELECT * FROM receipts WHERE id IN (...)
-        receipts_to_export = [
-            r for r in MOCK_RECEIPTS_DB 
-            if r['id'] in receipt_ids_to_export and r['status'] == 'Approved'
-        ]
-
-        if not receipts_to_export:
-            return jsonify({"success": False, "error": "No valid, approved receipts found for the selected IDs."}), 404
-
-        # --- 3. Generate the file based on the requested format ---
-
-        # --- CSV Generation ---
+        # --- CSV EXPORT ---
         if export_format == 'csv':
             si = io.StringIO()
             writer = csv.writer(si)
-            writer.writerow(['Receipt ID', 'Date', 'Vendor', 'Category', 'Total Amount', 'Tax Amount'])
-            for r in receipts_to_export:
-                writer.writerow([r['id'], r['date'], r['vendorName'], r['category'], r['totalAmount'], r.get('taxAmount', 0.0)])
+            # Header matching your requested columns
+            writer.writerow(['Date', 'Vendor', 'Address', 'Category', 'GSTIN', 'Tax', 'Total', 'Currency'])
+            
+            for r in receipts:
+                writer.writerow([
+                    r.get('date'),
+                    r.get('vendorName'),
+                    r.get('vendorAddress', ''),
+                    r.get('category'),
+                    r.get('gstin', ''),
+                    r.get('taxAmount', 0),
+                    r.get('totalAmount', 0),
+                    r.get('currency', '₹')
+                ])
             
             output = io.BytesIO(si.getvalue().encode('utf-8'))
-            return send_file(output, mimetype='text/csv', as_attachment=True, download_name='export.csv')
+            return send_file(output, mimetype='text/csv', as_attachment=True, download_name='receipt_export.csv')
 
-        # --- JSON Generation ---
+        # --- JSON EXPORT ---
         elif export_format == 'json':
-            output = io.BytesIO(json.dumps(receipts_to_export, indent=2).encode('utf-8'))
-            return send_file(output, mimetype='application/json', as_attachment=True, download_name='export.json')
+            output = io.BytesIO(json.dumps(receipts, indent=2).encode('utf-8'))
+            return send_file(output, mimetype='application/json', as_attachment=True, download_name='receipt_export.json')
 
-        # --- Tally XML Generation ---
+        # --- TALLY XML EXPORT ---
         elif export_format == 'xml':
             envelope = ET.Element("ENVELOPE")
-            # ... (The rest of your Tally XML generation logic goes here, looping over `receipts_to_export`)
-            # ... (This part is omitted for brevity but is the same as before)
+            header = ET.SubElement(envelope, "HEADER")
+            ET.SubElement(header, "TALLYREQUEST").text = "Import Data"
             
-            xml_string = ET.tostring(envelope, 'utf-8')
-            pretty_xml = minidom.parseString(xml_string).toprettyxml(indent="  ")
+            body = ET.SubElement(envelope, "BODY")
+            import_data = ET.SubElement(body, "IMPORTDATA")
+            request_desc = ET.SubElement(import_data, "REQUESTDESC")
+            ET.SubElement(request_desc, "REPORTNAME").text = "Vouchers"
+            
+            request_data_tag = ET.SubElement(import_data, "REQUESTDATA")
+            
+            for r in receipts:
+                tally_msg = ET.SubElement(request_data_tag, "TALLYMESSAGE", {"xmlns:UDF": "TallyUDF"})
+                voucher = ET.SubElement(tally_msg, "VOUCHER", {"VCHTYPE": "Purchase", "ACTION": "Create"})
+                
+                # Format Date for Tally (YYYYMMDD)
+                clean_date = r.get('date', '').replace('-', '')
+                ET.SubElement(voucher, "DATE").text = clean_date
+                ET.SubElement(voucher, "VOUCHERTYPENAME").text = "Purchase"
+                ET.SubElement(voucher, "PARTYLEDGERNAME").text = r.get('vendorName', 'Cash')
+                ET.SubElement(voucher, "PERSISTEDVIEW").text = "Accounting Voucher View"
+                
+                # Ledger Entries (Simplified for Tally compatibility)
+                # entry 1: Expense
+                all_ledger = ET.SubElement(voucher, "ALLLEDGERENTRIES.LIST")
+                ET.SubElement(all_ledger, "LEDGERNAME").text = r.get('category', 'Purchase')
+                ET.SubElement(all_ledger, "ISDEEMEDPOSITIVE").text = "YES"
+                ET.SubElement(all_ledger, "AMOUNT").text = f"-{r.get('totalAmount', 0)}"
+
+            xml_str = ET.tostring(envelope, 'utf-8')
+            pretty_xml = minidom.parseString(xml_str).toprettyxml(indent="  ")
             output = io.BytesIO(pretty_xml.encode('utf-8'))
-            return send_file(output, mimetype='application/xml', as_attachment=True, download_name='export.xml')
-        
-        else:
-            return jsonify({"success": False, "error": "Invalid format specified."}), 400
+            return send_file(output, mimetype='application/xml', as_attachment=True, download_name='tally_import.xml')
+
+        return jsonify({"success": False, "error": "Invalid format"}), 400
 
     except Exception as e:
-        print(f"Error during export: {e}")
-        return jsonify({"success": False, "error": "Failed to generate export"}), 500
+        logger.error(f"Export Error: {str(e)}")
+        return jsonify({"success": False, "error": "Failed to generate export file"}), 500
 
 if __name__ == '__main__':
-    app.run(debug=True)
+    app.run(debug=True, port=5000)
